@@ -45,6 +45,7 @@ GPU_TYPE = "H100"
 #   * `MAX_CONCURRENCY` — hard per-container cap (429 above this) and vLLM `--max-num-seqs`
 TARGET_CONCURRENCY = 8
 MAX_CONCURRENCY = 16
+BUFFER_CONTAINERS = 1
 
 app = modal.App("qwen3-asr-vllm")
 
@@ -80,9 +81,10 @@ with vllm_image.imports():
     port=VLLM_PORT,
     startup_timeout=20 * 60,
     min_containers=1,
+    buffer_containers=BUFFER_CONTAINERS,
     target_concurrency=TARGET_CONCURRENCY,
     max_concurrency=MAX_CONCURRENCY,
-    unauthenticated=True,
+    unauthenticated=False,
     routing_region="us-west",
     enable_memory_snapshot=True,
 )
@@ -228,11 +230,25 @@ if __name__ == "__main__":
     import asyncio
     import base64
     import json
+    import os
 
     import aiohttp
     import websockets
 
     async def main() -> None:
+        token_id = os.environ.get("MODAL_PROXY_TOKEN_ID", "").strip()
+        token_secret = os.environ.get("MODAL_PROXY_TOKEN_SECRET", "").strip()
+        if not token_id or not token_secret:
+            raise SystemExit(
+                "Missing Modal proxy credentials: set MODAL_PROXY_TOKEN_ID and "
+                "MODAL_PROXY_TOKEN_SECRET before running this test against the "
+                "authenticated qwen3-asr-vllm server."
+            )
+        proxy_headers = {
+            "Modal-Key": token_id,
+            "Modal-Secret": token_secret,
+        }
+
         server = modal.Server.from_name("qwen3-asr-vllm", "VLLMServer")
         audio_url = "https://qianwen-res.oss-cn-beijing.aliyuncs.com/Qwen3-ASR-Repo/asr_en.wav"
         async with (
@@ -240,7 +256,11 @@ if __name__ == "__main__":
             session.get(audio_url, timeout=aiohttp.ClientTimeout(total=60)) as response,
         ):
             pcm = _wav_to_pcm16_16k(await response.read())
-        async with websockets.connect(_ws_url(server.get_url()), max_size=None) as ws:
+        async with websockets.connect(
+            _ws_url(server.get_url()),
+            additional_headers=proxy_headers,
+            max_size=None,
+        ) as ws:
             created = json.loads(await ws.recv())
             print("session.created", created)
             await ws.send(json.dumps({"type": "session.update", "model": VLLM_MODEL_NAME}))

@@ -118,10 +118,12 @@ class ModalQwen3ASRService(SegmentedSTTService):
     def __init__(
         self,
         *,
-        api_key: str,
+        api_key: str = "",
         base_url: str,
         model: str,
         language: str = "en",
+        proxy_token_id: str | None = None,
+        proxy_token_secret: str | None = None,
         trailing_silence_secs: float = _TRAILING_SILENCE_SECS,
         ttfs_p99_latency: float = _DEFAULT_TTFS_P99_SECS,
         **kwargs,
@@ -136,6 +138,16 @@ class ModalQwen3ASRService(SegmentedSTTService):
         self._base_url = base_url
         self._transcriptions_url = _transcriptions_url(base_url)
         self._language = language
+        self._proxy_token_id = (
+            os.environ.get("MODAL_PROXY_TOKEN_ID", "")
+            if proxy_token_id is None
+            else proxy_token_id
+        ).strip()
+        self._proxy_token_secret = (
+            os.environ.get("MODAL_PROXY_TOKEN_SECRET", "")
+            if proxy_token_secret is None
+            else proxy_token_secret
+        ).strip()
         self._session: aiohttp.ClientSession | None = None
         self._warmup_task: asyncio.Task | None = None
         # Track active speech locally because STTService clears self._user_speaking
@@ -150,11 +162,30 @@ class ModalQwen3ASRService(SegmentedSTTService):
         # Keep 0.5 s of preroll instead of SegmentedSTTService's 1.0 s default.
         self._audio_buffer_size_1s = max(1, int(self.sample_rate * 2 * _PREROLL_SECS))
 
+    def _request_headers(self) -> dict[str, str]:
+        headers: dict[str, str] = {}
+        if self._proxy_token_id and self._proxy_token_secret:
+            headers["Modal-Key"] = self._proxy_token_id
+            headers["Modal-Secret"] = self._proxy_token_secret
+        elif self._proxy_token_id or self._proxy_token_secret:
+            logger.warning(
+                f"{self}: incomplete Modal proxy credentials; both "
+                "MODAL_PROXY_TOKEN_ID and MODAL_PROXY_TOKEN_SECRET must be set "
+                "(e.g. via the 'modal-proxy-token' Modal Secret)"
+            )
+        elif not os.environ.get("STT_BASE_URL"):
+            logger.warning(
+                f"{self}: MODAL_PROXY_TOKEN_ID and MODAL_PROXY_TOKEN_SECRET are not set; "
+                "requests to the authenticated qwen3-asr-vllm server will fail with HTTP 401 "
+                "(mount the 'modal-proxy-token' Modal Secret)"
+            )
+        if self._api_key:
+            headers["Authorization"] = f"Bearer {self._api_key}"
+        return headers
+
     def _ensure_session(self) -> aiohttp.ClientSession:
         if self._session is None or self._session.closed:
-            headers = {}
-            if self._api_key:
-                headers["Authorization"] = f"Bearer {self._api_key}"
+            headers = self._request_headers()
             timeout = aiohttp.ClientTimeout(total=_HTTP_TIMEOUT_SECS)
             self._session = aiohttp.ClientSession(headers=headers, timeout=timeout)
         return self._session
@@ -171,8 +202,14 @@ class ModalQwen3ASRService(SegmentedSTTService):
         """Open and warm the TLS/HTTP keep-alive connection before the first turn."""
         try:
             session = self._ensure_session()
-            async with session.get(_health_url(self._transcriptions_url)):
-                pass
+            async with session.get(_health_url(self._transcriptions_url)) as resp:
+                if resp.status in (401, 403):
+                    body = await resp.text()
+                    logger.warning(
+                        f"{self}: warmup /health returned HTTP {resp.status} "
+                        "(check MODAL_PROXY_TOKEN_ID and MODAL_PROXY_TOKEN_SECRET "
+                        f"in the 'modal-proxy-token' Modal Secret): {body[:300]}"
+                    )
         except asyncio.CancelledError:
             raise
         except Exception as exc:
@@ -233,6 +270,13 @@ class ModalQwen3ASRService(SegmentedSTTService):
         try:
             await self.start_processing_metrics()
             async with session.post(self._transcriptions_url, data=form) as resp:
+                if resp.status in (401, 403):
+                    body = await resp.text()
+                    raise RuntimeError(
+                        f"vLLM STT HTTP {resp.status} (authentication failed; check "
+                        "MODAL_PROXY_TOKEN_ID and MODAL_PROXY_TOKEN_SECRET in the "
+                        f"'modal-proxy-token' Modal Secret): {body[:300]}"
+                    )
                 if resp.status >= 400:
                     body = await resp.text()
                     raise RuntimeError(
