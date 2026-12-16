@@ -16,7 +16,8 @@ CLIENT_ROOT = Path("/client")
 BOT_APP_NAME = "phonon-pipecat-bot"
 BOT_SERVER_NAME = "VoiceBot"
 SESSION_COOKIE = "bot_session"
-SESSION_IDLE_SECONDS = 600
+# Modal's idle_timeout is the maximum call length.
+SESSION_MAX_SECONDS = 600
 
 
 def _browser_ice_servers(specs: list) -> list[dict]:
@@ -29,8 +30,8 @@ def _browser_ice_servers(specs: list) -> list[dict]:
     return servers
 
 
-def _bot() -> modal.Server:
-    return modal.Server.from_name(BOT_APP_NAME, BOT_SERVER_NAME)
+def _bot(bot_app_name: str = BOT_APP_NAME) -> modal.Server:
+    return modal.Server.from_name(bot_app_name, BOT_SERVER_NAME)
 
 
 async def _wait_healthy(url: str, token: str) -> dict:
@@ -51,7 +52,12 @@ async def _wait_healthy(url: str, token: str) -> dict:
             await asyncio.sleep(2)
 
 
-def _client_api():
+def _client_api(
+    bot_app_name: str = BOT_APP_NAME,
+    *,
+    title: str = "Phonon",
+    ask_guest_name: bool = False,
+):
     import httpx
     from fastapi import FastAPI, Request, Response
     from fastapi.responses import JSONResponse
@@ -62,16 +68,23 @@ def _client_api():
     def token_from(request: Request) -> str | None:
         return request.cookies.get(SESSION_COOKIE)
 
+    @api.get("/api/config")
+    def client_config() -> dict:
+        return {
+            "title": title,
+            "ask_guest_name": ask_guest_name,
+        }
+
     @api.post("/api/session")
     async def start_session(request: Request, response: Response):
-        server = _bot()
+        server = _bot(bot_app_name)
         previous = token_from(request)
         if previous:
             try:
                 await server.sessions.terminate.aio(previous)
             except Exception:
                 pass
-        session = await server.sessions.start.aio(idle_timeout=SESSION_IDLE_SECONDS)
+        session = await server.sessions.start.aio(idle_timeout=SESSION_MAX_SECONDS)
         url = await server.get_url.aio()
         try:
             if not url:
@@ -87,7 +100,7 @@ def _client_api():
             secure=True,
             samesite="lax",
             path="/",
-            max_age=SESSION_IDLE_SECONDS * 2,
+            max_age=SESSION_MAX_SECONDS * 2,
         )
         servers = _browser_ice_servers(health.get("ice_servers", []))
         return {"iceServers": servers, "iceConfig": {"iceServers": servers}}
@@ -96,42 +109,34 @@ def _client_api():
     async def end_session(request: Request):
         token = token_from(request)
         if token:
-            await _bot().sessions.terminate.aio(token)
+            await _bot(bot_app_name).sessions.terminate.aio(token)
         response = Response(status_code=204)
         response.delete_cookie(SESSION_COOKIE, path="/")
         return response
 
-    @api.get("/api/keepalive")
-    async def keepalive(request: Request):
-        token = token_from(request)
-        url = await _bot().get_url.aio()
-        if not token or not url:
-            return Response(status_code=401)
-        async with httpx.AsyncClient(timeout=30) as client:
-            upstream = await client.get(
-                f"{url}/health",
-                headers={"Modal-Authorization": f"Bearer {token}"},
-            )
-        if upstream.status_code != 200:
-            return Response(status_code=upstream.status_code)
-        return Response(status_code=204)
-
     @api.api_route("/api/offer", methods=["POST", "PATCH"])
     async def offer(request: Request):
         token = token_from(request)
-        url = await _bot().get_url.aio()
+        url = await _bot(bot_app_name).get_url.aio()
         if not token or not url:
             return JSONResponse({"detail": "no session"}, status_code=401)
         body = await request.body()
+        upstream_url = f"{url}/api/offer"
+        if request.url.query:
+            upstream_url = f"{upstream_url}?{request.url.query}"
+        headers = {
+            "Content-Type": request.headers.get("content-type", "application/json"),
+            "Modal-Authorization": f"Bearer {token}",
+        }
+        guest_name = request.headers.get("x-guest-name")
+        if guest_name is not None:
+            headers["X-Guest-Name"] = guest_name
         async with httpx.AsyncClient(timeout=120) as client:
             upstream = await client.request(
                 request.method,
-                f"{url}/api/offer",
+                upstream_url,
                 content=body,
-                headers={
-                    "Content-Type": request.headers.get("content-type", "application/json"),
-                    "Modal-Authorization": f"Bearer {token}",
-                },
+                headers=headers,
             )
         return Response(
             content=upstream.content,

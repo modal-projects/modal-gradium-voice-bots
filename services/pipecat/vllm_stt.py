@@ -1,28 +1,59 @@
-"""vLLM realtime speech-to-text for the Pipecat pipeline.
+"""vLLM Qwen3-ASR speech-to-text for the Pipecat pipeline.
 
-Pipecat's OpenAI realtime client speaks a different session dialect. This
-adapter sends 16 kHz PCM and reads ``transcription.delta`` / ``transcription.done``.
+Uses vLLM's ``POST /v1/audio/transcriptions`` endpoint on ``qwen3-asr-vllm``
+via Pipecat's ``SegmentedSTTService`` (driven by Silero VAD).
+
+Why HTTP ``/v1/audio/transcriptions`` instead of ``/v1/realtime``:
+vLLM 0.32.0's ``Qwen3ASRRealtimeGeneration`` slices streams at 5.0 s and, on
+any utterance > 5.0 s, re-transcribes the first 5 s verbatim (duplicating the
+user's transcript), inserts mid-sentence periods between slices, and drops
+trailing audio past 5 s. The batch ``/v1/audio/transcriptions`` endpoint on the
+exact same server handles arbitrary-length utterances cleanly in ~150-300 ms
+with zero duplication or truncation and does not hold a GPU sequence slot open
+between turns.
 """
 
-import base64
-import json
+from __future__ import annotations
+
+import asyncio
+from collections.abc import AsyncGenerator
 import os
 import re
 
+import aiohttp
 import modal
 from loguru import logger
 from pipecat.frames.frames import (
-    InterimTranscriptionFrame,
+    CancelFrame,
+    EndFrame,
+    ErrorFrame,
+    Frame,
+    StartFrame,
     TranscriptionFrame,
     VADUserStartedSpeakingFrame,
     VADUserStoppedSpeakingFrame,
 )
-from pipecat.services.openai.stt import OpenAIRealtimeSTTService
+from pipecat.processors.frame_processor import FrameDirection, FrameProcessorSetup
+from pipecat.services.settings import STTSettings
+from pipecat.services.stt_service import SegmentedSTTService, STTService
 from pipecat.utils.time import time_now_iso8601
-from websockets.protocol import State
 
 STT_APP_NAME = "qwen3-asr-vllm"
 STT_SERVER_NAME = "VLLMServer"
+
+# Pre-speech audio retained before VADUserStartedSpeakingFrame so the opening
+# syllable is never clipped (Silero VAD_START_SECS is 0.2 s).
+_PREROLL_SECS = 0.5
+# Trailing silence padded after VADUserStoppedSpeakingFrame (on top of VAD's
+# 0.2 s stop window) so Qwen3-ASR finishes the final word cleanly.
+_TRAILING_SILENCE_SECS = 0.3
+# Safety-net STT P99 latency (seconds) broadcast to TurnAnalyzerUserTurnStopStrategy;
+# normal finalized segments release immediately in ~0.15-0.35 s.
+_DEFAULT_TTFS_P99_SECS = 1.5
+_HTTP_TIMEOUT_SECS = 30.0
+
+# Defensive cleanup if Qwen3-ASR ever emits its "language English<asr_text>" wrapper.
+_QWEN_PREAMBLE = re.compile(r"language\s*[A-Za-z]*\s*<asr_text>", re.IGNORECASE)
 
 
 def _stt_server() -> modal.Server:
@@ -43,11 +74,34 @@ def _ws_realtime_url(service_url: str) -> str:
     return base
 
 
-def stt_ws_url() -> str:
-    """Websocket URL for the qwen3-asr realtime transcription session.
+def _transcriptions_url(service_url: str) -> str:
+    """Normalize any ws(s)/http(s) vLLM STT URL into ``.../v1/audio/transcriptions``."""
+    base = service_url.strip().rstrip("/")
+    if base.startswith("wss://"):
+        base = "https://" + base.removeprefix("wss://")
+    elif base.startswith("ws://"):
+        base = "http://" + base.removeprefix("ws://")
+    elif not (base.startswith("https://") or base.startswith("http://")):
+        raise RuntimeError(f"unsupported STT URL {service_url}")
 
-    ``STT_BASE_URL`` skips the Server lookup. An http(s) override is rewritten
-    to ws(s) and ``/v1/realtime`` is appended when it is missing.
+    if base.endswith("/v1/audio/transcriptions"):
+        return base
+    if base.endswith("/v1/realtime"):
+        base = base.removesuffix("/v1/realtime")
+    elif base.endswith("/v1"):
+        base = base.removesuffix("/v1")
+    return base.rstrip("/") + "/v1/audio/transcriptions"
+
+
+def _health_url(transcriptions_url: str) -> str:
+    return transcriptions_url.removesuffix("/v1/audio/transcriptions") + "/health"
+
+
+def stt_ws_url() -> str:
+    """STT service URL for ``qwen3-asr-vllm`` (kept under legacy name for callers).
+
+    ``STT_BASE_URL`` skips the Modal Server lookup. Both ``ws(s)://.../v1/realtime``
+    and ``http(s)://...`` URLs are accepted by ``ModalQwen3ASRService``.
     """
     override = os.environ.get("STT_BASE_URL")
     if override:
@@ -58,172 +112,161 @@ def stt_ws_url() -> str:
     return _ws_realtime_url(service_url)
 
 
-# vLLM's realtime endpoint expects 16 kHz PCM. OpenAI's is 24 kHz.
-_PCM_RATE = 16000
-# Audio kept locally so the start of an utterance is not clipped. vLLM 0.32
-# transcribes whatever has been appended, in 5 s slices, and a slice of
-# silence comes back as "嗯".
-_PREROLL_SECS = 0.5
-# Qwen3-ASR writes "language Chinese<asr_text>…" around the words. This server
-# streams that wrapper as transcript text. session.update language is ignored.
-_QWEN_PREAMBLE = re.compile(r"language\s*[A-Za-z]*\s*<asr_text>", re.IGNORECASE)
+class ModalQwen3ASRService(SegmentedSTTService):
+    """VAD-segmented Qwen3-ASR transcription via vLLM ``/v1/audio/transcriptions``."""
 
-
-class ModalQwen3ASRService(OpenAIRealtimeSTTService):
-    """vLLM ``/v1/realtime`` transcription.
-
-    Generation starts on ``input_audio_buffer.commit`` and a short utterance
-    is only transcribed when that commit is ``final``. Audio is forwarded
-    only while the user is speaking, plus a short preroll.
-    """
-
-    def __init__(self, *, api_key: str, base_url: str, model: str, **kwargs):
+    def __init__(
+        self,
+        *,
+        api_key: str,
+        base_url: str,
+        model: str,
+        language: str = "en",
+        trailing_silence_secs: float = _TRAILING_SILENCE_SECS,
+        ttfs_p99_latency: float = _DEFAULT_TTFS_P99_SECS,
+        **kwargs,
+    ):
         super().__init__(
-            api_key=api_key,
-            base_url=base_url,
-            turn_detection=False,
-            settings=OpenAIRealtimeSTTService.Settings(model=model),
+            trailing_silence_secs=trailing_silence_secs,
+            ttfs_p99_latency=ttfs_p99_latency,
+            settings=STTSettings(model=model, language=language),
             **kwargs,
         )
-        self._raw_transcript = ""
-        self._last_final = ""
-        self._speaking = False
-        self._preroll = bytearray()
-        self._utterance_bytes = 0
+        self._api_key = api_key
+        self._base_url = base_url
+        self._transcriptions_url = _transcriptions_url(base_url)
+        self._language = language
+        self._session: aiohttp.ClientSession | None = None
+        self._warmup_task: asyncio.Task | None = None
+        # Track active speech locally because STTService clears self._user_speaking
+        # before SegmentedSTTService._handle_user_stopped_speaking runs.
+        self._has_speech = False
 
-    async def _connect_websocket(self):
-        try:
-            if self._websocket and self._websocket.state is State.OPEN:
-                return
-            self._session_ready = False
+    def can_generate_metrics(self) -> bool:
+        return True
+
+    async def setup(self, setup: FrameProcessorSetup):
+        await super().setup(setup)
+        # Keep 0.5 s of preroll instead of SegmentedSTTService's 1.0 s default.
+        self._audio_buffer_size_1s = max(1, int(self.sample_rate * 2 * _PREROLL_SECS))
+
+    def _ensure_session(self) -> aiohttp.ClientSession:
+        if self._session is None or self._session.closed:
             headers = {}
             if self._api_key:
                 headers["Authorization"] = f"Bearer {self._api_key}"
-            self._websocket = await self._websocket_connect(
-                uri=self._base_url,
-                additional_headers=headers,
-            )
-            await self._call_event_handler("on_connected")
+            timeout = aiohttp.ClientTimeout(total=_HTTP_TIMEOUT_SECS)
+            self._session = aiohttp.ClientSession(headers=headers, timeout=timeout)
+        return self._session
+
+    async def _close_session(self) -> None:
+        if self._warmup_task is not None:
+            await self.cancel_task(self._warmup_task)
+            self._warmup_task = None
+        if self._session is not None and not self._session.closed:
+            await self._session.close()
+        self._session = None
+
+    async def _warmup(self) -> None:
+        """Open and warm the TLS/HTTP keep-alive connection before the first turn."""
+        try:
+            session = self._ensure_session()
+            async with session.get(_health_url(self._transcriptions_url)):
+                pass
+        except asyncio.CancelledError:
+            raise
         except Exception as exc:
-            await self.push_error(
-                error_msg=f"Error connecting to vLLM Realtime STT: {exc}",
-                exception=exc,
-            )
-            self._websocket = None
+            logger.debug(f"{self}: warmup /health failed (non-fatal): {exc}")
 
-    async def _send_session_update(self):
-        self._raw_transcript = ""
-        await self._ws_send(
-            {
-                "type": "session.update",
-                "model": self._settings.model,
-                "language": "en",
-            }
-        )
-        self._session_ready = True
+    async def start(self, frame: StartFrame):
+        await super().start(frame)
+        self._ensure_session()
+        self._warmup_task = self.create_task(self._warmup(), name="vllm_stt_warmup")
 
-    async def process_frame(self, frame, direction):
-        if isinstance(frame, VADUserStartedSpeakingFrame):
-            self._speaking = True
-            self._raw_transcript = ""
-            self._last_final = ""
-            preroll = bytes(self._preroll)
-            self._preroll.clear()
-            if preroll:
-                await self._append_audio(preroll)
-        await super().process_frame(frame, direction)
-        if isinstance(frame, VADUserStoppedSpeakingFrame):
-            self._speaking = False
+    async def stop(self, frame: EndFrame):
+        await super().stop(frame)
+        await self._close_session()
 
-    async def _send_audio(self, audio: bytes):
-        audio = await self._resampler.resample(audio, self.sample_rate, _PCM_RATE)
-        if not audio:
+    async def cancel(self, frame: CancelFrame):
+        await super().cancel(frame)
+        await self._close_session()
+
+    async def cleanup(self):
+        await super().cleanup()
+        await self._close_session()
+
+    async def _handle_user_started_speaking(self, frame: VADUserStartedSpeakingFrame):
+        self._has_speech = True
+        await super()._handle_user_started_speaking(frame)
+
+    async def _handle_user_stopped_speaking(self, frame: VADUserStoppedSpeakingFrame):
+        # Ignore stray VAD stop events that had no preceding start so pure
+        # silence is never submitted to Qwen3-ASR.
+        if not self._has_speech:
             return
-        if not self._speaking:
-            self._preroll.extend(audio)
-            max_bytes = int(_PCM_RATE * 2 * _PREROLL_SECS)
-            extra = len(self._preroll) - max_bytes
-            if extra > 0:
-                del self._preroll[:extra]
+        self._has_speech = False
+        await super()._handle_user_stopped_speaking(frame)
+
+    async def push_frame(
+        self, frame: Frame, direction: FrameDirection = FrameDirection.DOWNSTREAM
+    ):
+        if isinstance(frame, TranscriptionFrame):
+            # Only finalize when no newer speech is in progress or queued;
+            # otherwise TurnAnalyzerUserTurnStopStrategy could end the turn on an
+            # earlier segment before the tail of the utterance finishes transcribing.
+            frame.finalized = not self._has_speech and self._segment_queue.empty()
+        await STTService.push_frame(self, frame, direction)
+
+    async def run_stt(self, audio: bytes) -> AsyncGenerator[Frame, None]:
+        pcm_bytes = max(0, len(audio) - 44)
+        seconds = pcm_bytes / (max(1, self.sample_rate) * 2)
+        if pcm_bytes == 0:
             return
-        await self._append_audio(audio)
 
-    async def _append_audio(self, audio: bytes):
-        self._utterance_bytes += len(audio)
-        await self._ws_send(
-            {
-                "type": "input_audio_buffer.append",
-                "audio": base64.b64encode(audio).decode("utf-8"),
-            }
+        session = self._ensure_session()
+        form = aiohttp.FormData()
+        form.add_field("file", audio, filename="audio.wav", content_type="audio/wav")
+        form.add_field("model", self._settings.model or "Qwen/Qwen3-ASR-0.6B")
+        if self._language:
+            form.add_field("language", self._language)
+
+        try:
+            await self.start_processing_metrics()
+            async with session.post(self._transcriptions_url, data=form) as resp:
+                if resp.status >= 400:
+                    body = await resp.text()
+                    raise RuntimeError(
+                        f"vLLM STT HTTP {resp.status}: {body[:300]}"
+                    )
+                payload = await resp.json()
+            await self.stop_processing_metrics()
+        except Exception as exc:
+            await self.stop_processing_metrics()
+            logger.error(f"{self}: transcription failed ({seconds:.2f}s): {exc}")
+            yield ErrorFrame(error=f"vLLM STT error: {exc}")
+            return
+
+        raw_text = payload.get("text") or ""
+        speech = _qwen_speech(raw_text)
+        if not speech:
+            logger.debug(f"stt {seconds:.2f}s -> <empty>")
+            return
+
+        logger.info(f"stt {seconds:.2f}s -> {speech}")
+        yield TranscriptionFrame(
+            speech,
+            self._user_id,
+            time_now_iso8601(),
+            result=payload,
         )
-
-    async def _commit_audio_buffer(self):
-        seconds = self._utterance_bytes / (_PCM_RATE * 2)
-        self._utterance_bytes = 0
-        logger.info(f"stt commit {seconds:.2f}s")
-        # Non-final starts generation. Final flushes a clip shorter than the
-        # server's 5 s segment.
-        await self._ws_send({"type": "input_audio_buffer.commit"})
-        await self._ws_send({"type": "input_audio_buffer.commit", "final": True})
-
-    async def _receive_messages(self):
-        if not self._websocket:
-            raise Exception("Websocket not connected")
-        async for message in self._websocket:
-            try:
-                evt = json.loads(message)
-            except json.JSONDecodeError:
-                logger.warning("Failed to parse WebSocket message")
-                continue
-            evt_type = evt.get("type", "")
-            if evt_type == "session.created":
-                self._raw_transcript = ""
-                await self._handle_session_created(evt)
-            elif evt_type == "transcription.delta":
-                self._raw_transcript += evt.get("delta", "")
-                speech = _qwen_speech(self._raw_transcript)
-                if speech:
-                    await self._push_transcript(speech, final=False)
-            elif evt_type == "transcription.done":
-                raw = evt.get("text") or self._raw_transcript
-                self._raw_transcript = ""
-                speech = _qwen_speech(raw)
-                if speech and speech != self._last_final:
-                    self._last_final = speech
-                    await self._push_transcript(speech, final=True)
-            elif evt_type == "error":
-                await self._handle_error(evt)
-            else:
-                logger.trace(f"Unhandled vLLM realtime event: {evt_type}")
-
-    async def _handle_error(self, evt: dict):
-        error = evt.get("error", {})
-        if isinstance(error, str):
-            error_msg = error
-            error_code = evt.get("code", "")
-        else:
-            error_msg = error.get("message", "Unknown error")
-            error_code = error.get("code", "")
-        msg = f"vLLM Realtime STT error [{error_code}]: {error_msg}"
-        await self.push_error(error_msg=msg)
-        raise Exception(msg)
-
-    async def _push_transcript(self, speech: str, *, final: bool):
-        if final:
-            logger.info(f"stt {speech}")
-        frame = (
-            TranscriptionFrame(speech, self._user_id, time_now_iso8601(), finalized=True)
-            if final
-            else InterimTranscriptionFrame(speech, self._user_id, time_now_iso8601())
-        )
-        await self.push_frame(frame)
 
 
 def _qwen_speech(raw: str) -> str | None:
-    """Drop Qwen's language wrapper and return the spoken text.
-
-    ``None`` means the wrapper is still arriving and there is no speech yet.
-    """
+    """Drop Qwen's language wrapper (if present) and normalize whitespace."""
+    if not raw:
+        return None
     if "<asr_text>" not in raw and raw.lstrip().lower().startswith("language"):
         return None
-    return _QWEN_PREAMBLE.sub("", raw).replace("<asr_text>", "").strip()
+    cleaned = _QWEN_PREAMBLE.sub(" ", raw).replace("<asr_text>", " ")
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    return cleaned or None
