@@ -1,6 +1,11 @@
 # modal-phonon-voice-bot
 
-A [Pipecat](https://docs.pipecat.ai/) voice agent on Modal with [Gradium Phonon](https://huggingface.co/gradium/phonon-31m-en) text-to-speech running in the same CPU container as the agent. Each call is a [Modal Session](https://modal.com/docs/guide/sticky-sessions) pinned to that container, which makes autoscaling with WebRTC easy on Modal. The session idle timeout is the maximum call length (10 minutes). The LLM is a Modal Dedicated Endpoint using PhoneLLM Mini Alpha 2. Speech-to-text uses Qwen3-ASR served with vLLM - also running on Modal.
+Two [Pipecat](https://docs.pipecat.ai/) voice agents on Modal sharing Qwen3-ASR speech-to-text (`services/qwen3-asr-vllm.py`), [Modal Sessions](https://modal.com/docs/guide/sticky-sessions), and Small WebRTC transport, each with its own self-contained `voice-ui-kit` frontend (`web/phonon/` and `web/tts_multistream/`). Each call is a Modal Session pinned to one container, which makes autoscaling with WebRTC straightforward. The session idle timeout is the maximum call length (10 minutes).
+
+- **Phonon voice bot (`phonon_bot.py`, app `phonon-pipecat-bot`)**: single-speaker assistant running [Gradium Phonon](https://huggingface.co/gradium/phonon-31m-en) (`gradium/phonon-31m-en`, q8 on CPU) in-process on the bot container (cached on Modal Volume `phonon-7e71a02d`), using the [PhoneLLM Mini Alpha 2](https://modal.com/library/pipecat/phonellm-mini-alpha-2) Dedicated Endpoint.
+- **Multistream podcast bot (`tts_multistream_bot.py`, app `tts-multistream-bot`)**: two-host podcast interviewer (Mo & Dal) streaming 48 kHz audio over Gradium's `tts-multistream` WebSocket API (private beta; requires a Gradium API key), using DeepSeek-V4.1-Flash via Modal's Model API (`MODAL_PROXY_TOKEN_ID` / `MODAL_PROXY_TOKEN_SECRET`), with a guest-name prompt before connecting.
+
+Phonon voice bot demo:
 
 https://github.com/user-attachments/assets/85a1f003-c83c-4082-ae1f-f800c96f470e
 
@@ -14,14 +19,15 @@ cd modal-phonon-voice-bot
 - A Modal account.
 - [uv](https://docs.astral.sh/uv/).
 - Node.js and npm, to build the console.
+- For `tts_multistream_bot.py` only: a Gradium API key with `tts-multistream` access, and Modal Model API proxy credentials (`MODAL_PROXY_TOKEN_ID` and `MODAL_PROXY_TOKEN_SECRET`).
 
-## Setup
+## Shared setup
 
-### 1. Create a Modal account and set up the CLI
+All commands below assume your default Modal environment.
 
-Create a Modal account at [modal.com](https://modal.com) if you do not have one.
+### 1. Modal CLI and Python dependencies
 
-From the repo root:
+Create a Modal account at [modal.com](https://modal.com) if you do not have one. From the repo root:
 
 ```bash
 uv sync
@@ -30,56 +36,78 @@ uv run modal setup
 
 `uv run modal setup` authenticates the CLI.
 
-### 2. Install Python dependencies
+### 2. Deploy Qwen3-ASR
 
 From the repo root:
-
-```bash
-uv sync
-```
-
-The project name is `modal-phonon-voice-bot`.
-
-### 3. Phonon weights
-
-The bot downloads the q8 English weights from [gradium/phonon-31m-en](https://huggingface.co/gradium/phonon-31m-en) when they are not already cached to the Modal Volume. 
-`ptts` reads these files at the volume root: `config.json`, `model.q8.gguf`, `tokenizer.json`, and `default-voice.safetensors` (the voice named `default`).
-
-### 4. Qwen3-ASR
-
-From the repo root,:
 
 ```bash
 uv run modal deploy services/qwen3-asr-vllm.py
 ```
 
-### 5. PhoneLLM Endpoint
+## Deploying the Phonon bot (`phonon_bot.py`)
+
+### 1. PhoneLLM Endpoint
 
 Deploy [PhoneLLM Mini Alpha 2](https://modal.com/library/pipecat/phonellm-mini-alpha-2) in the same Modal environment as the bot with the name `phonellm-mini-alpha-2`. The bot looks up the Endpoint by name at startup.
 
-### 6. Build the frontend
-
-From `web/`:
+### 2. Build the frontend
 
 ```bash
-npm install
-npm run build
+cd web/phonon && npm install && npm run build
 ```
 
-`npm run build` runs Vite and writes `../client` which will be attached to frontend image.
+`npm run build` runs Vite and writes `web/phonon/dist/`, which `phonon_bot.py` attaches to its frontend image alongside `web/phonon/client_host.py`.
 
+### 3. Deploy the bot
 
-### 7. Deploy Bot to Modal
-
-From the repo root, after the frontend build:
+From the repo root:
 
 ```bash
 uv run modal deploy phonon_bot.py
 ```
 
-### 7. Try it out
+On first start, the bot downloads the q8 English weights from [gradium/phonon-31m-en](https://huggingface.co/gradium/phonon-31m-en) and caches them on Modal Volume `phonon-7e71a02d` (`config.json`, `model.q8.gguf`, `tokenizer.json`, and `default-voice.safetensors`, voice `default`).
 
-Open the `site` URL printed by deploy. Click Connect to start a conversations. The Metrics tab shows TTFX metrics for each of the three services: STT, LLM, TTS.
+## Deploying the Multistream podcast bot (`tts_multistream_bot.py`)
 
-#### Note 
-Currently ICE is STUN only. On a network that cannot use that STUN server, e.g. has a restrictive NAT, the call may not connect. See the Pipecat docs to configure a TURN server.
+### 1. Create Modal Secrets
+
+Create the two Secrets expected by `tts_multistream_bot.py`:
+
+```bash
+uv run modal secret create gradium-api-key \
+  GRADIUM_API_KEY=<your-gradium-api-key>
+
+uv run modal secret create modal-proxy-token \
+  MODAL_PROXY_TOKEN_ID=<your-modal-proxy-token-id> \
+  MODAL_PROXY_TOKEN_SECRET=<your-modal-proxy-token-secret>
+```
+
+By default, `services/pipecat/deepseek_llm.py` targets a Modal Model API endpoint running `deepseek-ai/DeepSeek-V4.1-Flash-1214-Fast`. To use your own Modal Model API or OpenAI-compatible endpoint, override `LLM_BASE_URL` and `LLM_MODEL` (and optionally `LLM_REASONING_EFFORT`, which defaults to `low`, or `LLM_API_KEY` if not using a Modal proxy token).
+
+### 2. Build the frontend
+
+```bash
+cd web/tts_multistream && npm install && npm run build
+```
+
+`npm run build` runs Vite and writes `web/tts_multistream/dist/`, which `tts_multistream_bot.py` attaches to its frontend image alongside `web/tts_multistream/client_host.py`.
+
+### 3. Deploy the bot
+
+From the repo root:
+
+```bash
+uv run modal deploy tts_multistream_bot.py
+```
+
+## Try it out
+
+Each bot has its own self-contained Vite frontend and `client_host.py` under `web/phonon/` and `web/tts_multistream/`.
+
+Open the `site` URL printed by deploy. For the podcast bot, enter your name first to enable Connect. Click Connect and allow microphone access to start a conversation. The Metrics tab shows TTFX metrics for each of the three services: STT, LLM, and TTS.
+
+#### Notes
+
+- Session idle timeout is 10 minutes (`SESSION_MAX_SECONDS = 600` in `web/phonon/client_host.py` and `web/tts_multistream/client_host.py`), which caps maximum call length.
+- Currently ICE is STUN only. On a network that cannot use that STUN server, e.g. has a restrictive NAT, the call may not connect. See the Pipecat docs to configure a TURN server.

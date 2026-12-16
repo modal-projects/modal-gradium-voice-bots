@@ -99,16 +99,6 @@ function bindSession(client: PipecatClient) {
   });
 }
 
-type ClientConfig = {
-  title: string;
-  askGuestName: boolean;
-};
-
-const DEFAULT_CONFIG: ClientConfig = {
-  title: "Phonon",
-  askGuestName: false,
-};
-
 const CONNECT_LOCK_ATTR = "guestNameLocked";
 const CONNECT_LOCK_TITLE = "Enter your name above to enable Connect";
 
@@ -170,7 +160,6 @@ function lockConnectButton(button: HTMLButtonElement) {
 }
 
 export default function App() {
-  const [config, setConfig] = useState<ClientConfig>(DEFAULT_CONFIG);
   const [guestName, setGuestName] = useState("");
   const [callActive, setCallActive] = useState(false);
   const [nudgeInput, setNudgeInput] = useState(false);
@@ -196,40 +185,15 @@ export default function App() {
     };
   }, []);
 
-  useEffect(() => {
-    let cancelled = false;
-    fetch("/api/config")
-      .then((res) => (res.ok ? res.json() : null))
-      .then(
-        (
-          data: { title?: unknown; ask_guest_name?: unknown } | null,
-        ) => {
-          if (cancelled || !data) return;
-          const nextTitle =
-            typeof data.title === "string" && data.title.trim()
-              ? data.title.trim()
-              : DEFAULT_CONFIG.title;
-          const nextAskGuestName = Boolean(data.ask_guest_name);
-          setConfig({ title: nextTitle, askGuestName: nextAskGuestName });
-          document.title = nextTitle;
-        },
-      )
-      .catch(() => {});
-    return () => {
-      cancelled = true;
-    };
-  }, []);
-
   const trimmedGuestName = guestName.trim();
-  const connectBlocked =
-    config.askGuestName && !trimmedGuestName && !callActive;
+  const connectBlocked = !trimmedGuestName && !callActive;
 
-  // Focus the guest name input once podcast mode activates and no name is set.
+  // Focus the guest name input on initial render or after disconnect if empty.
   useEffect(() => {
-    if (config.askGuestName && !callActive && !currentGuestName.trim()) {
+    if (!callActive && !currentGuestName.trim()) {
       guestInputRef.current?.focus();
     }
-  }, [config.askGuestName, callActive]);
+  }, [callActive]);
 
   // ConsoleTemplate does not expose a prop to disable its header ConnectButton.
   // Sync the Connect button's disabled state directly (only when its label is
@@ -258,10 +222,6 @@ export default function App() {
 
     syncConnectButton();
 
-    if (!config.askGuestName) {
-      return;
-    }
-
     const observer = new MutationObserver(syncConnectButton);
     observer.observe(container, {
       childList: true,
@@ -274,7 +234,7 @@ export default function App() {
     return () => {
       observer.disconnect();
     };
-  }, [config.askGuestName, connectBlocked]);
+  }, [connectBlocked]);
 
   const promptForGuestName = useCallback(() => {
     guestInputRef.current?.focus();
@@ -344,89 +304,87 @@ export default function App() {
   return (
     <ThemeProvider>
       <div className="w-full h-dvh bg-background flex flex-col">
-        {config.askGuestName && (
-          <div className={`guest-banner ${bannerStateClass}`}>
-            <div className="guest-banner__inner">
-              <div className="guest-banner__label-group">
-                <label htmlFor="guest-name-input" className="guest-banner__label">
-                  Guest Name
-                </label>
-                {!callActive && (
-                  <span
-                    className={`guest-banner__badge ${
-                      trimmedGuestName
-                        ? "guest-banner__badge--ready"
-                        : "guest-banner__badge--required"
-                    }`}
-                  >
-                    {trimmedGuestName ? "Ready" : "Required"}
-                  </span>
-                )}
-              </div>
-
-              <input
-                ref={guestInputRef}
-                id="guest-name-input"
-                type="text"
-                required
-                autoFocus={!callActive && !trimmedGuestName}
-                maxLength={60}
-                autoComplete="name"
-                placeholder="Type your name to join..."
-                value={guestName}
-                disabled={callActive}
-                onKeyDown={handleGuestInputKeyDown}
-                onChange={(event) => {
-                  const next = event.target.value;
-                  currentGuestName = next;
-                  setGuestName(next);
-                }}
-                className={`guest-banner__input${
-                  nudgeInput ? " guest-banner__input--nudge" : ""
-                }`}
-              />
-
-              <span
-                className={`guest-banner__status ${
-                  callActive
-                    ? "guest-banner__status--active"
-                    : trimmedGuestName
-                      ? "guest-banner__status--ready"
-                      : "guest-banner__status--needs-name"
-                }`}
-                aria-live="polite"
-              >
-                {callActive ? (
-                  <>
-                    <span className="guest-banner__live-dot" aria-hidden="true" />
-                    {trimmedGuestName ? `On air as ${trimmedGuestName}` : "On air"}
-                  </>
-                ) : trimmedGuestName ? (
-                  <>
-                    <svg
-                      width="15"
-                      height="15"
-                      viewBox="0 0 16 16"
-                      fill="none"
-                      aria-hidden="true"
-                    >
-                      <path
-                        d="M3.5 8.5L6.5 11.5L12.5 4.5"
-                        stroke="currentColor"
-                        strokeWidth="2.2"
-                        strokeLinecap="round"
-                        strokeLinejoin="round"
-                      />
-                    </svg>
-                    Ready to join as {trimmedGuestName}
-                  </>
-                ) : (
-                  "Enter your name to enable Connect"
-                )}
-              </span>
+        <div className={`guest-banner ${bannerStateClass}`}>
+          <div className="guest-banner__inner">
+            <div className="guest-banner__label-group">
+              <label htmlFor="guest-name-input" className="guest-banner__label">
+                Guest Name
+              </label>
+              {!callActive && (
+                <span
+                  className={`guest-banner__badge ${
+                    trimmedGuestName
+                      ? "guest-banner__badge--ready"
+                      : "guest-banner__badge--required"
+                  }`}
+                >
+                  {trimmedGuestName ? "Ready" : "Required"}
+                </span>
+              )}
             </div>
+
+            <input
+              ref={guestInputRef}
+              id="guest-name-input"
+              type="text"
+              required
+              autoFocus={!callActive && !trimmedGuestName}
+              maxLength={60}
+              autoComplete="name"
+              placeholder="Type your name to join..."
+              value={guestName}
+              disabled={callActive}
+              onKeyDown={handleGuestInputKeyDown}
+              onChange={(event) => {
+                const next = event.target.value;
+                currentGuestName = next;
+                setGuestName(next);
+              }}
+              className={`guest-banner__input${
+                nudgeInput ? " guest-banner__input--nudge" : ""
+              }`}
+            />
+
+            <span
+              className={`guest-banner__status ${
+                callActive
+                  ? "guest-banner__status--active"
+                  : trimmedGuestName
+                    ? "guest-banner__status--ready"
+                    : "guest-banner__status--needs-name"
+              }`}
+              aria-live="polite"
+            >
+              {callActive ? (
+                <>
+                  <span className="guest-banner__live-dot" aria-hidden="true" />
+                  {trimmedGuestName ? `On air as ${trimmedGuestName}` : "On air"}
+                </>
+              ) : trimmedGuestName ? (
+                <>
+                  <svg
+                    width="15"
+                    height="15"
+                    viewBox="0 0 16 16"
+                    fill="none"
+                    aria-hidden="true"
+                  >
+                    <path
+                      d="M3.5 8.5L6.5 11.5L12.5 4.5"
+                      stroke="currentColor"
+                      strokeWidth="2.2"
+                      strokeLinecap="round"
+                      strokeLinejoin="round"
+                    />
+                  </svg>
+                  Ready to join as {trimmedGuestName}
+                </>
+              ) : (
+                "Enter your name to enable Connect"
+              )}
+            </span>
           </div>
-        )}
+        </div>
         <div
           ref={consoleContainerRef}
           onClickCapture={handleConsoleClickCapture}
@@ -435,12 +393,8 @@ export default function App() {
         >
           <ConsoleTemplate
             transportType="smallwebrtc"
-            titleText={config.title}
-            userLabelText={
-              config.askGuestName && trimmedGuestName
-                ? trimmedGuestName
-                : undefined
-            }
+            titleText="Multistream Podcast"
+            userLabelText={trimmedGuestName || undefined}
             clientOptions={clientOptions}
             startBotParams={startBotParams}
             startBotResponseTransformer={offerParams}

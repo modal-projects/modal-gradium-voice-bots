@@ -40,10 +40,10 @@ from services.pipecat.dual_speaker import strip_gradium_markup
 DEFAULT_WS_URL = "wss://api.gradium.ai/api/speech/tts"
 DEFAULT_MODEL = "tts-multistream"
 DEFAULT_VOICES: tuple[str, ...] = (
-    "4SZHfMpw-p46Ywgs",  # Speaker 0: Harper
-    "ShNU5dzYbQnT1B5z",  # Speaker 1: Nolan
+    "4SZHfMpw-p46Ywgs",  # Speaker 0: Mo (Harper voice)
+    "ShNU5dzYbQnT1B5z",  # Speaker 1: Dal (Nolan voice)
 )
-DEFAULT_SPEAKER_NAMES: tuple[str, ...] = ("Harper", "Nolan")
+DEFAULT_SPEAKER_NAMES: tuple[str, ...] = ("Mo", "Dal")
 DEFAULT_SAMPLE_RATE = 48000
 DEFAULT_PADDING_BONUS = -0.75
 _SETUP_TIMEOUT_S = 15.0

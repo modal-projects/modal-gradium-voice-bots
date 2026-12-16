@@ -3,8 +3,8 @@
 A sticky session pins each call to one container. Small WebRTC signaling
 (the SDP offer and ICE candidate patches) has to reach that same process,
 because the peer connection lives in memory next to Phonon. ``modal deploy
-phonon_bot.py`` also publishes ``site``, which serves ``client/`` and proxies
-signaling. The LLM
+phonon_bot.py`` also publishes ``site``, which serves ``web/phonon/dist/``
+and proxies signaling. The LLM
 is the phonellm-mini-alpha-2 Endpoint. STT is the qwen3-asr-vllm Server's
 realtime websocket. Silero VAD and Smart Turn run in this same container.
 """
@@ -209,13 +209,16 @@ with image.imports():
     max_concurrency=1,
     scaledown_window=60,
     exit_grace_period=120,
-    compute_region='us-west',
     routing_region='us-west',
     min_containers = 1,
     buffer_containers = 1,
     enable_memory_snapshot=True,
 )
 @modal.sessioned()
+@modal.experimental.localized(
+    preferred_distance='short',
+    max_distance='medium',
+)
 class VoiceBot:
     @modal.enter(snap=True)
     def startup(self) -> None:
@@ -311,10 +314,13 @@ client_image = (
     modal.Image.debian_slim(python_version="3.13")
     .uv_pip_install("fastapi", "httpx")
     .add_local_file(
-        Path(__file__).parent / "web" / "client_host.py",
+        Path(__file__).parent / "web" / "phonon" / "client_host.py",
         "/root/client_host.py",
     )
-    .add_local_dir(Path(__file__).parent / "client", remote_path="/client")
+    .add_local_dir(
+        Path(__file__).parent / "web" / "phonon" / "dist",
+        remote_path="/client",
+    )
     .add_local_python_source("services")
 )
 

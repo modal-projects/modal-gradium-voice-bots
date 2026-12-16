@@ -3,8 +3,8 @@
 A sticky session pins each call to one container so SmallWebRTC signaling
 (SDP offer and ICE candidate patches) reaches the same process holding the
 peer connection and pre-warmed Gradium WebSocket. ``modal deploy
-tts_multistream_bot.py`` also publishes ``site``, which serves ``client/``
-and proxies signaling.
+tts_multistream_bot.py`` also publishes ``site``, which serves
+``web/tts_multistream/dist/`` and proxies signaling.
 
 Pipeline:
   SmallWebRTC -> Qwen3-ASR (vLLM realtime WS) -> Silero VAD + Smart Turn ->
@@ -23,8 +23,8 @@ app = modal.App("tts-multistream-bot")
 
 PORT = 8000
 TTS_SAMPLE_RATE = 48000
-DEFAULT_VOICES = ("4SZHfMpw-p46Ywgs", "ShNU5dzYbQnT1B5z")  # Harper (0), Nolan (1)
-SPEAKER_NAMES = ("Harper", "Nolan")
+DEFAULT_VOICES = ("4SZHfMpw-p46Ywgs", "ShNU5dzYbQnT1B5z")  # Mo (0, Harper voice), Dal (1, Nolan voice)
+SPEAKER_NAMES = ("Mo", "Dal")
 DEFAULT_PADDING_BONUS = -0.75
 
 # Empty by default: the ASR server does not require a bearer token.
@@ -67,21 +67,21 @@ def build_intro_lines(guest_name: str | None) -> list[tuple[int, str]]:
         return [
             (
                 0,
-                f"Welcome to the show everyone, I am Harper, and today we are glad to have {clean_name} joining us.",
+                f"Welcome everyone, I am Mo, and thanks for joining us {clean_name}.",
             ),
             (
                 1,
-                f"And I am Nolan, thanks so much for being here {clean_name}. To get us started, what would you like to talk about today?",
+                "And I am Dal, what would you like to talk about today?",
             ),
         ]
     return [
         (
             0,
-            "Welcome to the show everyone, I am Harper, and we have a guest joining us in the studio today.",
+            "Welcome everyone, I am Mo, and we have a guest in the studio today.",
         ),
         (
             1,
-            "And I am Nolan, thanks so much for being here. Go ahead and introduce yourself, and tell us what you would like to talk about today.",
+            "And I am Dal, tell us your name and what you want to talk about today.",
         ),
     ]
 
@@ -107,20 +107,22 @@ def build_system_prompt(guest_name: str | None) -> str:
 
     return f"""\
 You are co-hosting a warm, curious conversational podcast interview with the human caller as today's guest:
-Harper is [0] and Nolan is [1].
+Mo is [0] and Dal is [1].
 
 Guest context:
 {guest_line}
 
 Host approach:
-- Both Harper [0] and Nolan [1] are warm, curious, and inquisitive co-hosts.
+- Both Mo [0] and Dal [1] are warm, curious, and inquisitive co-hosts.
 - Their shared goal is to help a listener clearly understand whatever topic the guest brings to the table.
-- Listen closely to what the guest says, ask clear follow-up questions, help unpack interesting details or unfamiliar jargon for the audience, and build naturally on each other's questions.
+- Let the guest do most of the talking. Give a quick, grounded reaction and hand the mic right back with a single crisp question.
+- Listen closely, unpack interesting details or unfamiliar jargon briefly for the audience, and build naturally on each other's questions.
 - Keep the tone natural, grounded, and conversational. Do not be jokey, sarcastic, skeptical, teasing, or theatrical.
 
 Output rules:
-- Prefix every speaker turn with [0] for Harper or [1] for Nolan, and alternate naturally.
-- Keep every reply tight and conversational so the guest gets plenty of airtime: two to three short alternating lines total per user turn, one to two brief sentences per line, ending with an inviting follow-up or question for the guest.
+- Prefix every speaker turn with [0] for Mo or [1] for Dal, and alternate naturally.
+- Keep every reply very brief so the guest does most of the talking: one to two short alternating lines total per user turn, usually one short sentence per line around ten to eighteen words max. Never give multi-sentence speeches or preamble summaries.
+- End with one crisp follow-up question or prompt that hands the mic straight back to the guest.
 - Your text goes straight to speech synthesis. Use only . , ? ! punctuation. Never use markdown, quotes, colons, semicolons, bullet lists, parentheses, or dashes.
 - Write all numbers, times, and prices the way they are spoken aloud, like twenty four, six thirty, or four dollars and fifty cents.
 - Use expressive tags very sparingly, and only when genuinely warranted:
@@ -130,13 +132,13 @@ Output rules:
 Examples:
 User: I have been working on urban heat islands and how street trees change neighborhood temperatures.
 Assistant:
-[0] [curious] That sounds really interesting, especially since most people notice the shade right away without realizing how much is happening behind the scenes.
-[1] For listeners who are hearing the term urban heat island for the first time, how would you explain what causes it in a city?
+[0] [curious] That is a great topic, especially since everyone feels the heat in summer.
+[1] For listeners new to urban heat islands, what actually causes cities to get hotter?
 
 User: Basically dark asphalt and roofs absorb sunlight all day and release that heat slowly at night, so cities can stay five to ten degrees warmer than nearby rural areas.
 Assistant:
-[1] That makes a lot of sense, so the heat really lingers even after the sun goes down [[mm-hmm]].
-[0] And when you bring street trees into a neighborhood like that, is the cooling mostly from shade, or are the trees doing something else too?
+[1] So that trapped heat really sticks around long after sunset [[mm-hmm]].
+[0] When you add street trees, is the cooling mostly shade or something else too?
 """
 
 image = (
@@ -353,12 +355,15 @@ with image.imports():
     max_concurrency=1,
     scaledown_window=60,
     exit_grace_period=120,
-    compute_region="us-west",
     routing_region="us-west",
     min_containers=1,
     buffer_containers=1,
 )
 @modal.sessioned()
+@modal.experimental.localized(
+    preferred_distance='short',
+    max_distance='medium',
+)
 class VoiceBot:
     @modal.enter()
     def startup(self) -> None:
@@ -479,10 +484,13 @@ client_image = (
     modal.Image.debian_slim(python_version="3.13")
     .uv_pip_install("fastapi", "httpx")
     .add_local_file(
-        Path(__file__).parent / "web" / "client_host.py",
+        Path(__file__).parent / "web" / "tts_multistream" / "client_host.py",
         "/root/client_host.py",
     )
-    .add_local_dir(Path(__file__).parent / "client", remote_path="/client")
+    .add_local_dir(
+        Path(__file__).parent / "web" / "tts_multistream" / "dist",
+        remote_path="/client",
+    )
     .add_local_python_source("services")
 )
 
@@ -499,8 +507,4 @@ def site():
     """Serve the browser client and proxy its WebRTC signaling."""
     from client_host import _client_api
 
-    return _client_api(
-        bot_app_name="tts-multistream-bot",
-        title="Multistream Podcast",
-        ask_guest_name=True,
-    )
+    return _client_api()

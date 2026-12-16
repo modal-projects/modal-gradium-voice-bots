@@ -84,9 +84,12 @@ with vllm_image.imports():
     target_concurrency=MAX_CONNECTIONS,
     max_concurrency=MAX_CONNECTIONS,
     unauthenticated=True,
-    compute_region="us-west",
     routing_region="us-west",
     enable_memory_snapshot=True,
+)
+@modal.experimental.localized(
+    preferred_distance='short',
+    max_distance='medium',
 )
 class VLLMServer:
     @modal.enter()

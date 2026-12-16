@@ -1,8 +1,9 @@
 .DS_Store
 .venv/
-web/node_modules/
+web/*/node_modules/
 
-# Vite build output (web/vite.config.ts outDir).
+# Vite build outputs (web/*/vite.config.ts outDir).
+web/*/dist/
 /client/
 
 # Python bytecode caches.

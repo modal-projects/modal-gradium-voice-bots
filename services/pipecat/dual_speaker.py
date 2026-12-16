@@ -10,7 +10,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 import re
 
-DEFAULT_SPEAKER_NAMES: tuple[str, ...] = ("Harper", "Nolan")
+DEFAULT_SPEAKER_NAMES: tuple[str, ...] = ("Mo", "Dal")
 
 # Common abbreviations that end with '.' and should not trigger a sentence split.
 _ABBREVIATIONS: frozenset[str] = frozenset(
@@ -57,12 +57,33 @@ _BRACKET_SPEAKER_PREFIX_RE = re.compile(
     re.IGNORECASE,
 )
 
-# Defensive name-prefix fallback at line/segment starts, e.g. "Harper:" / "Nolan:".
-_NAME_SPEAKER_RE = re.compile(r"^(harper|nolan)\s*:", re.IGNORECASE)
-_NAME_SPEAKER_PREFIX_RE = re.compile(
-    r"^(?:h(?:a(?:r(?:p(?:e(?:r\s*)?)?)?)?)?|n(?:o(?:l(?:a(?:n\s*)?)?)?)?)$",
-    re.IGNORECASE,
-)
+def _build_name_prefix_pattern(name: str) -> str:
+    """Build a regex matching any non-empty prefix of ``name`` (plus trailing spaces)."""
+    chars = [re.escape(ch) for ch in name]
+    if not chars:
+        return ""
+    pattern = f"{chars[-1]}\\s*"
+    for ch in reversed(chars[:-1]):
+        pattern = f"{ch}(?:{pattern})?"
+    return pattern
+
+
+def _compile_name_regexes(
+    speaker_names: tuple[str, ...],
+) -> tuple[re.Pattern[str] | None, re.Pattern[str] | None]:
+    names = [name.strip() for name in speaker_names if name and name.strip()]
+    if not names:
+        return None, None
+    full_pattern = "|".join(re.escape(name) for name in names)
+    prefix_pattern = "|".join(_build_name_prefix_pattern(name) for name in names)
+    return (
+        re.compile(rf"^({full_pattern})\s*:", re.IGNORECASE),
+        re.compile(rf"^(?:{prefix_pattern})$", re.IGNORECASE),
+    )
+
+
+# Defensive name-prefix fallback at line/segment starts, e.g. "Mo:" / "Dal:".
+_NAME_SPEAKER_RE, _NAME_SPEAKER_PREFIX_RE = _compile_name_regexes(DEFAULT_SPEAKER_NAMES)
 
 
 @dataclass(frozen=True)
@@ -90,9 +111,11 @@ class SpeakerStreamSplitter:
         speaker_names: tuple[str, ...] = DEFAULT_SPEAKER_NAMES,
     ):
         self._num_speakers = max(1, num_speakers)
-        self._name_to_id = {
-            name.lower(): idx for idx, name in enumerate(speaker_names[: self._num_speakers])
-        }
+        active_names = tuple(speaker_names[: self._num_speakers])
+        self._name_to_id = {name.lower(): idx for idx, name in enumerate(active_names)}
+        self._name_speaker_re, self._name_speaker_prefix_re = _compile_name_regexes(
+            active_names
+        )
         self.reset()
 
     def reset(self) -> None:
@@ -101,7 +124,7 @@ class SpeakerStreamSplitter:
         self._last_emitted_speaker: int | None = None
         # Pending characters not yet committed to spoken text (e.g. partial tag or lookahead).
         self._pending: str = ""
-        # Whether we are at a position where a bare "Harper:" / "Nolan:" label may appear.
+        # Whether we are at a position where a bare "Mo:" / "Dal:" label may appear.
         self._at_segment_start: bool = True
 
     def feed(self, text: str) -> list[SpeakerChunk]:
@@ -153,29 +176,34 @@ class SpeakerStreamSplitter:
             ch = buf[i]
 
             # 1. At segment start (or right after a newline), skip leading whitespace
-            #    and check for defensive "Harper:" / "Nolan:" prefixes.
+            #    and check for defensive "Mo:" / "Dal:" prefixes.
             if bracket_depth == 0 and angle_depth == 0 and at_segment_start:
                 if ch in " \t\r\n":
                     i += 1
                     continue
 
-                tail = buf[i:]
-                name_match = _NAME_SPEAKER_RE.match(tail)
-                if name_match:
-                    prefix_text = buf[seg_start:i]
-                    emitted = self._emit(prefix_text)
-                    if emitted is not None:
-                        chunks.append(emitted)
-                    speaker_id = self._name_to_id.get(name_match.group(1).lower(), 0)
-                    self._switch_speaker(speaker_id)
-                    i += name_match.end()
-                    seg_start = i
-                    at_segment_start = True
-                    continue
+                if self._name_speaker_re is not None:
+                    tail = buf[i:]
+                    name_match = self._name_speaker_re.match(tail)
+                    if name_match:
+                        prefix_text = buf[seg_start:i]
+                        emitted = self._emit(prefix_text)
+                        if emitted is not None:
+                            chunks.append(emitted)
+                        speaker_id = self._name_to_id.get(name_match.group(1).lower(), 0)
+                        self._switch_speaker(speaker_id)
+                        i += name_match.end()
+                        seg_start = i
+                        at_segment_start = True
+                        continue
 
-                if not final and _NAME_SPEAKER_PREFIX_RE.match(tail):
-                    # Could still complete into "Harper:" or "Nolan:" on the next token.
-                    break
+                    if (
+                        not final
+                        and self._name_speaker_prefix_re is not None
+                        and self._name_speaker_prefix_re.match(tail)
+                    ):
+                        # Could still complete into "Mo:" or "Dal:" on the next token.
+                        break
 
             # 2. Check for bracketed speaker tags ([0], [1], [speaker 0], [speaker 1])
             #    outside <...> tags and outside nested [[...]] brackets.
