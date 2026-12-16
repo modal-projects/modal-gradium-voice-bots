@@ -23,7 +23,7 @@ app = modal.App("tts-multistream-bot")
 
 PORT = 8000
 TTS_SAMPLE_RATE = 48000
-DEFAULT_VOICES = ("4SZHfMpw-p46Ywgs", "ShNU5dzYbQnT1B5z")  # Mo (0, Harper voice), Dal (1, Nolan voice)
+DEFAULT_VOICES = ("4SZHfMpw-p46Ywgs", "40QrMVgAxFiUnP9f")  # Mo (0, Harper voice), Dal (1, Micah voice)
 SPEAKER_NAMES = ("Mo", "Dal")
 DEFAULT_PADDING_BONUS = -0.75
 

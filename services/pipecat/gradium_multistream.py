@@ -41,7 +41,7 @@ DEFAULT_WS_URL = "wss://api.gradium.ai/api/speech/tts"
 DEFAULT_MODEL = "tts-multistream"
 DEFAULT_VOICES: tuple[str, ...] = (
     "4SZHfMpw-p46Ywgs",  # Speaker 0: Mo (Harper voice)
-    "ShNU5dzYbQnT1B5z",  # Speaker 1: Dal (Nolan voice)
+    "40QrMVgAxFiUnP9f",  # Speaker 1: Dal (Micah voice)
 )
 DEFAULT_SPEAKER_NAMES: tuple[str, ...] = ("Mo", "Dal")
 DEFAULT_SAMPLE_RATE = 48000
