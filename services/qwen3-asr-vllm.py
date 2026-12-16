@@ -36,16 +36,15 @@ VLLM_WHEEL = (
     "https://github.com/vllm-project/vllm/releases/download/v0.32.0/"
     "vllm-0.32.0%2Bcu129-cp38-abi3-manylinux_2_28_x86_64.whl"
 )
-# 0.6B fits a 24GB card. Realtime re-encodes the growing utterance, so size
-# MAX_CONNECTIONS from a benchmark before raising it.
+# 0.6B fits a 24GB card. Sized for stateless /v1/audio/transcriptions turns
+# on H100: scale out above TARGET_CONCURRENCY while allowing bursts up to
+# MAX_CONCURRENCY (matching vLLM's --max-num-seqs) instead of returning 429.
 GPU_TYPE = "H100"
 
-# One open /v1/realtime socket is one engine sequence and one in-flight
-# request. These three stay equal:
-#   * `--max-num-seqs` — sequences vLLM batches on the GPU
-#   * `target_concurrency` — sockets per container before Modal scales out
-#   * `max_concurrency` — hard cap; a full container returns 429
-MAX_CONNECTIONS = 4
+#   * `TARGET_CONCURRENCY` — in-flight requests per container before Modal scales out
+#   * `MAX_CONCURRENCY` — hard per-container cap (429 above this) and vLLM `--max-num-seqs`
+TARGET_CONCURRENCY = 8
+MAX_CONCURRENCY = 16
 
 app = modal.App("qwen3-asr-vllm")
 
@@ -81,8 +80,8 @@ with vllm_image.imports():
     port=VLLM_PORT,
     startup_timeout=20 * 60,
     min_containers=1,
-    target_concurrency=MAX_CONNECTIONS,
-    max_concurrency=MAX_CONNECTIONS,
+    target_concurrency=TARGET_CONCURRENCY,
+    max_concurrency=MAX_CONCURRENCY,
     unauthenticated=True,
     routing_region="us-west",
     enable_memory_snapshot=True,
@@ -105,7 +104,7 @@ class VLLMServer:
             "--port",
             str(VLLM_PORT),
             "--max-num-seqs",
-            str(MAX_CONNECTIONS),
+            str(MAX_CONCURRENCY),
             "--gpu-memory-utilization",
             "0.9",
             "--hf-overrides",
@@ -117,11 +116,12 @@ class VLLMServer:
         await self.wait_for_server()
         version = await self.server_version()
         logger.info(
-            "vLLM realtime server ready (version=%s, pinned=%s, model=%s, connections=%d)",
+            "vLLM server ready (version=%s, pinned=%s, model=%s, target_concurrency=%d, max_concurrency=%d)",
             version,
             VLLM_VERSION,
             VLLM_MODEL_NAME,
-            MAX_CONNECTIONS,
+            TARGET_CONCURRENCY,
+            MAX_CONCURRENCY,
         )
 
     async def wait_for_server(self, healthcheck_timeout: float = 18 * 60) -> None:
@@ -277,10 +277,9 @@ if __name__ == "__main__":
 # =============================================================================
 # - A reconnect does not resume. vLLM drops the audio buffer and text prefix
 #   when the socket closes. The client has to send the audio again.
-# - An open socket counts as one concurrent request. target_concurrency and
-#   max_concurrency match --max-num-seqs so a full GPU returns 429 and Modal
-#   scales out instead of queueing more streams on it.
-# - Realtime Qwen3-ASR re-encodes the accumulated utterance on each segment
-#   (default about 2s of new audio). Cost grows with utterance length. Size
-#   MAX_CONNECTIONS from audio-seconds/sec and time-to-first-delta, not from
-#   decode-bound LLM concurrency.
+# - target_concurrency (8) triggers Modal scale-out while max_concurrency (16)
+#   matches --max-num-seqs so short bursts batch on the GPU instead of
+#   immediately returning 429 before a new container warms up.
+# - If using /v1/realtime WebSockets (which re-encode the accumulated utterance
+#   and hold a sequence slot open), size concurrency conservatively from
+#   audio-seconds/sec and time-to-first-delta rather than batch HTTP turns.
