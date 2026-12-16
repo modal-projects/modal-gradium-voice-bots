@@ -1,4 +1,4 @@
-# modal-phonon-voice-bot
+# modal-gradium-voice-bots
 
 Two [Pipecat](https://docs.pipecat.ai/) voice agents on Modal sharing Qwen3-ASR speech-to-text (`services/qwen3-asr-vllm.py`), [Modal Sessions](https://modal.com/docs/guide/sticky-sessions), and Small WebRTC transport, each with its own self-contained `voice-ui-kit` frontend (`web/phonon/` and `web/tts_multistream/`). Each call is a Modal Session pinned to one container, which makes autoscaling with WebRTC straightforward. The session idle timeout is the maximum call length (10 minutes).
 
