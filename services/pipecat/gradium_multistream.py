@@ -12,9 +12,12 @@ import asyncio
 import base64
 from collections.abc import AsyncGenerator, Mapping, Sequence
 from dataclasses import dataclass
+from datetime import datetime
 import json
+import re
 from typing import Any
 
+import aiohttp
 from loguru import logger
 from websockets import ConnectionClosedOK
 from websockets.protocol import State
@@ -38,17 +41,272 @@ from pipecat.utils.tracing.service_decorators import traced_tts
 from services.pipecat.dual_speaker import strip_gradium_markup
 
 DEFAULT_WS_URL = "wss://api.gradium.ai/api/speech/tts"
+DEFAULT_VOICES_URL = "https://api.gradium.ai/api/voices/"
 DEFAULT_MODEL = "tts-multistream"
 DEFAULT_VOICES: tuple[str, ...] = (
-    "4SZHfMpw-p46Ywgs",  # Speaker 0: Mo (Harper voice)
-    "40QrMVgAxFiUnP9f",  # Speaker 1: Dal (Micah voice)
+    "4SZHfMpw-p46Ywgs",  # Speaker 0: Mo (Harper catalog voice)
+    "40QrMVgAxFiUnP9f",  # Speaker 1: Dal (Micah catalog voice)
 )
 DEFAULT_SPEAKER_NAMES: tuple[str, ...] = ("Mo", "Dal")
 DEFAULT_SAMPLE_RATE = 48000
 DEFAULT_PADDING_BONUS = -0.75
 _SETUP_TIMEOUT_S = 15.0
+_VOICES_TIMEOUT_S = 15.0
+_VOICES_PAGE_LIMIT = 100
+_VOICES_MAX_PAGES = 20
 _MAX_SETUP_RETRIES = 4
 _BASE_RETRY_DELAY_S = 0.5
+
+_UUID_RE = re.compile(
+    r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+)
+_VOICE_UID_RE = re.compile(r"^[A-Za-z0-9_-]{16}$")
+
+
+def _extract_voices_list(payload: Any) -> list[dict[str, Any]]:
+    """Extract a list of voice metadata dicts from a Gradium ``/api/voices/`` response."""
+    if isinstance(payload, list):
+        items = payload
+    elif isinstance(payload, Mapping):
+        raw_items = (
+            payload.get("voices")
+            if isinstance(payload.get("voices"), list)
+            else payload.get("items")
+            if isinstance(payload.get("items"), list)
+            else payload.get("data")
+            if isinstance(payload.get("data"), list)
+            else []
+        )
+        items = raw_items
+    else:
+        return []
+    return [dict(item) for item in items if isinstance(item, Mapping)]
+
+
+def _voice_uid(voice: Mapping[str, Any]) -> str:
+    """Return the canonical voice ID from a Gradium voice metadata object."""
+    for key in ("uid", "voice_id", "id"):
+        val = voice.get(key)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    return ""
+
+
+def _voice_name(voice: Mapping[str, Any]) -> str:
+    """Return the display name from a Gradium voice metadata object."""
+    val = voice.get("name")
+    return val.strip() if isinstance(val, str) else ""
+
+
+def _looks_like_voice_id(spec: str) -> bool:
+    """Return True when ``spec`` looks like a raw Gradium voice UID rather than a name."""
+    if _UUID_RE.match(spec):
+        return True
+    if not _VOICE_UID_RE.match(spec):
+        return False
+    has_digit = any(ch.isdigit() for ch in spec)
+    has_alpha = any(ch.isalpha() for ch in spec)
+    if has_digit and has_alpha:
+        return True
+    # 16-char base64url tokens with mixed case and '-'/'_' are opaque IDs.
+    return (
+        any(ch.isupper() for ch in spec)
+        and any(ch.islower() for ch in spec)
+        and any(ch in "-_" for ch in spec)
+    )
+
+
+def _voice_recency_key(voice: Mapping[str, Any], index: int) -> tuple[int, float, str, int]:
+    """Return a comparable sort key preferring the most recently created voice."""
+    for key in ("created_at", "created", "updated_at"):
+        val = voice.get(key)
+        if isinstance(val, (int, float)) and not isinstance(val, bool):
+            return (2, float(val), "", index)
+        if isinstance(val, str) and val.strip():
+            text = val.strip()
+            try:
+                dt = datetime.fromisoformat(text.replace("Z", "+00:00"))
+                return (2, dt.timestamp(), "", index)
+            except ValueError:
+                return (1, 0.0, text, index)
+    return (0, 0.0, "", index)
+
+
+def _match_voice_in_pool(
+    spec: str,
+    voices: Sequence[Mapping[str, Any]],
+) -> tuple[str | None, int]:
+    """Match ``spec`` by exact UID, exact name, or case-insensitive name.
+
+    Custom voices (``is_catalog=False``) always take precedence over catalog
+    voices. Returns ``(uid, duplicate_count)`` where ``duplicate_count`` is the
+    number of matching voices in the winning pool/tier.
+    """
+    # 1. Exact UID match across all supplied voices.
+    for voice in voices:
+        uid = _voice_uid(voice)
+        if uid and uid == spec:
+            return uid, 1
+
+    custom_voices = [v for v in voices if not bool(v.get("is_catalog", False))]
+    catalog_voices = [v for v in voices if bool(v.get("is_catalog", False))]
+    spec_cf = spec.casefold()
+
+    for pool in (custom_voices, catalog_voices):
+        if not pool:
+            continue
+        exact_matches = [
+            v for v in pool if _voice_uid(v) and _voice_name(v) == spec
+        ]
+        matches = exact_matches or [
+            v for v in pool if _voice_uid(v) and _voice_name(v).casefold() == spec_cf
+        ]
+        if matches:
+            _, chosen = max(
+                enumerate(matches),
+                key=lambda pair: _voice_recency_key(pair[1], pair[0]),
+            )
+            return _voice_uid(chosen), len(matches)
+
+    return None, 0
+
+
+async def _fetch_gradium_voices(
+    session: aiohttp.ClientSession,
+    *,
+    voices_url: str,
+    api_key: str,
+    include_catalog: bool,
+) -> list[dict[str, Any]]:
+    """Fetch voices from Gradium's ``GET /api/voices/`` endpoint."""
+    headers = {"x-api-key": api_key}
+    collected: list[dict[str, Any]] = []
+    seen_uids: set[str] = set()
+    skip = 0
+
+    for _ in range(_VOICES_MAX_PAGES):
+        params: dict[str, Any] = {
+            "skip": skip,
+            "limit": _VOICES_PAGE_LIMIT,
+            "include_catalog": "true" if include_catalog else "false",
+        }
+
+        async with session.get(voices_url, headers=headers, params=params) as resp:
+            if resp.status != 200:
+                body = (await resp.text()).strip()
+                if len(body) > 300:
+                    body = body[:300] + "..."
+                raise RuntimeError(
+                    f"Gradium voices API returned HTTP {resp.status}: {body or resp.reason}"
+                )
+            payload = await resp.json(content_type=None)
+
+        page = _extract_voices_list(payload)
+        if not page:
+            break
+
+        new_items = 0
+        for item in page:
+            uid = _voice_uid(item)
+            if uid and uid in seen_uids:
+                continue
+            if uid:
+                seen_uids.add(uid)
+            collected.append(item)
+            new_items += 1
+
+        if len(page) < _VOICES_PAGE_LIMIT or new_items == 0:
+            break
+        skip += len(page)
+
+    return collected
+
+
+async def resolve_gradium_voices(
+    voices: Sequence[str],
+    *,
+    api_key: str,
+    voices_url: str = DEFAULT_VOICES_URL,
+    timeout_s: float = _VOICES_TIMEOUT_S,
+) -> tuple[str, ...]:
+    """Resolve configured Gradium voice names or raw UIDs via ``GET /api/voices/``."""
+    cleaned = [spec.strip() for spec in voices]
+    if any(not spec for spec in cleaned):
+        raise ValueError("Gradium voice names and IDs must be non-empty strings.")
+
+    resolved: list[str | None] = [
+        spec if _looks_like_voice_id(spec) else None for spec in cleaned
+    ]
+    pending_indices = [idx for idx, uid in enumerate(resolved) if uid is None]
+    if not pending_indices:
+        return tuple(uid for uid in resolved if uid is not None)
+
+    timeout = aiohttp.ClientTimeout(total=timeout_s)
+    async with aiohttp.ClientSession(timeout=timeout) as session:
+        custom_voices = await _fetch_gradium_voices(
+            session,
+            voices_url=voices_url,
+            api_key=api_key,
+            include_catalog=False,
+        )
+
+        unresolved_indices: list[int] = []
+        for idx in pending_indices:
+            spec = cleaned[idx]
+            uid, match_count = _match_voice_in_pool(spec, custom_voices)
+            if uid is not None:
+                if match_count > 1:
+                    logger.warning(
+                        f"gradium_multistream found {match_count} voices named {spec!r}; "
+                        f"selecting most recent uid={uid}"
+                    )
+                resolved[idx] = uid
+            else:
+                unresolved_indices.append(idx)
+
+        if unresolved_indices:
+            all_voices = await _fetch_gradium_voices(
+                session,
+                voices_url=voices_url,
+                api_key=api_key,
+                include_catalog=True,
+            )
+            missing: list[str] = []
+            for idx in unresolved_indices:
+                spec = cleaned[idx]
+                uid, match_count = _match_voice_in_pool(spec, all_voices)
+                if uid is not None:
+                    if match_count > 1:
+                        logger.warning(
+                            f"gradium_multistream found {match_count} voices named {spec!r}; "
+                            f"selecting most recent uid={uid}"
+                        )
+                    resolved[idx] = uid
+                else:
+                    missing.append(spec)
+
+            if missing:
+                available_custom = sorted(
+                    {
+                        _voice_name(v)
+                        for v in custom_voices
+                        if not bool(v.get("is_catalog", False)) and _voice_name(v)
+                    }
+                )
+                missing_str = ", ".join(repr(name) for name in missing)
+                if available_custom:
+                    avail_str = ", ".join(repr(name) for name in available_custom)
+                    raise RuntimeError(
+                        f"Gradium voice(s) not found: {missing_str}. "
+                        f"Available custom voices: [{avail_str}]."
+                    )
+                raise RuntimeError(
+                    f"Gradium voice(s) not found: {missing_str}. "
+                    "No custom voices were returned by Gradium /api/voices/ "
+                    "(create them in Gradium Studio or pass raw catalog voice IDs)."
+                )
+
+    return tuple(uid for uid in resolved if uid is not None)
 
 
 @dataclass
@@ -80,6 +338,7 @@ class GradiumMultistreamTTSService(InterruptibleTTSService):
         voices: Sequence[str] = DEFAULT_VOICES,
         speaker_names: Sequence[str] = DEFAULT_SPEAKER_NAMES,
         url: str = DEFAULT_WS_URL,
+        voices_url: str = DEFAULT_VOICES_URL,
         model: str = DEFAULT_MODEL,
         padding_bonus: float = DEFAULT_PADDING_BONUS,
         turn_gap: float | None = None,
@@ -91,7 +350,9 @@ class GradiumMultistreamTTSService(InterruptibleTTSService):
     ):
         voice_list = [v.strip() for v in voices if v and v.strip()]
         if len(voice_list) < 2:
-            raise ValueError("GradiumMultistreamTTSService requires at least 2 voice IDs.")
+            raise ValueError(
+                "GradiumMultistreamTTSService requires at least 2 voice names or IDs."
+            )
 
         default_settings = self.Settings(
             model=model,
@@ -118,7 +379,10 @@ class GradiumMultistreamTTSService(InterruptibleTTSService):
 
         self._api_key = api_key
         self._url = url
+        self._voices_url = voices_url
         self._voices: tuple[str, ...] = tuple(voice_list)
+        self._resolved_voices: tuple[str, ...] | None = None
+        self._resolve_lock: asyncio.Lock = asyncio.Lock()
         self._speaker_names: tuple[str, ...] = tuple(speaker_names)
 
         cfg: dict[str, Any] = {"padding_bonus": padding_bonus}
@@ -148,12 +412,37 @@ class GradiumMultistreamTTSService(InterruptibleTTSService):
         """Enable TTFB/TTFA metrics in the Pipecat metrics UI."""
         return True
 
-    def _build_setup_msg(self) -> dict[str, Any]:
+    async def _resolve_voices(self) -> tuple[str, ...]:
+        """Resolve configured voice names to Gradium UIDs once and cache the result."""
+        if self._resolved_voices is not None:
+            return self._resolved_voices
+        async with self._resolve_lock:
+            if self._resolved_voices is not None:
+                return self._resolved_voices
+            resolved = await resolve_gradium_voices(
+                self._voices,
+                api_key=self._api_key,
+                voices_url=self._voices_url,
+            )
+            self._resolved_voices = resolved
+            self._settings.voice = resolved[0]
+            mapping = ", ".join(
+                f"{spec} -> {uid}" for spec, uid in zip(self._voices, resolved)
+            )
+            logger.info(f"gradium_multistream resolved voices: {mapping}")
+            return resolved
+
+    def _build_setup_msg(self, voices: Sequence[str] | None = None) -> dict[str, Any]:
+        active_voices = (
+            tuple(voices)
+            if voices is not None
+            else (self._resolved_voices or self._voices)
+        )
         setup_msg: dict[str, Any] = {
             "type": "setup",
             "model_name": self._settings.model or DEFAULT_MODEL,
-            "voice_id": self._voices[0],
-            "additional_voice_ids": list(self._voices[1:]),
+            "voice_id": active_voices[0],
+            "additional_voice_ids": list(active_voices[1:]),
             "output_format": "pcm",
         }
         if self._json_config:
@@ -282,8 +571,9 @@ class GradiumMultistreamTTSService(InterruptibleTTSService):
 
     async def _open_ready_session(self) -> tuple[Any, dict[str, Any]]:
         """Connect to Gradium, send ``setup``, and await ``ready`` with short backoff."""
+        resolved_voices = await self._resolve_voices()
         headers = {"x-api-key": self._api_key}
-        setup_payload = json.dumps(self._build_setup_msg())
+        setup_payload = json.dumps(self._build_setup_msg(resolved_voices))
 
         last_exc: Exception | None = None
         for attempt in range(_MAX_SETUP_RETRIES + 1):

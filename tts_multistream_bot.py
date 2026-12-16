@@ -23,15 +23,19 @@ app = modal.App("tts-multistream-bot")
 
 PORT = 8000
 TTS_SAMPLE_RATE = 48000
-DEFAULT_VOICES = ("4SZHfMpw-p46Ywgs", "40QrMVgAxFiUnP9f")  # Mo (0, Harper voice), Dal (1, Micah voice)
+# Custom Gradium voice names resolved via GET /api/voices/ at startup.
+# Override with GRADIUM_VOICES (comma-separated names or raw Gradium voice IDs).
+DEFAULT_VOICES = ("Mo", "Dal")
 SPEAKER_NAMES = ("Mo", "Dal")
 DEFAULT_PADDING_BONUS = -0.75
 
-# Empty by default: the ASR server does not require a bearer token.
+# Optional upstream bearer token for vLLM; Modal proxy auth uses MODAL_PROXY_SECRET_NAME.
 STT_API_KEY = os.environ.get("STT_API_KEY", "")
 STT_MODEL = os.environ.get("STT_MODEL", "Qwen/Qwen3-ASR-0.6B")
 
 # Modal Secret names injected into VoiceBot containers.
+# MODAL_PROXY_SECRET_NAME supplies MODAL_PROXY_TOKEN_ID / MODAL_PROXY_TOKEN_SECRET
+# for both the DeepSeek Model API endpoint and the authenticated qwen3-asr-vllm server.
 GRADIUM_SECRET_NAME = os.environ.get("GRADIUM_SECRET_NAME", "gradium-api-key")
 MODAL_PROXY_SECRET_NAME = os.environ.get("MODAL_PROXY_SECRET_NAME", "modal-proxy-token")
 
@@ -158,7 +162,9 @@ def _tts_voices() -> tuple[str, ...]:
         return DEFAULT_VOICES
     voices = tuple(part.strip() for part in raw.split(",") if part.strip())
     if len(voices) < 2:
-        raise RuntimeError("GRADIUM_VOICES must contain at least 2 comma-separated voice IDs")
+        raise RuntimeError(
+            "GRADIUM_VOICES must contain at least 2 comma-separated voice names or IDs"
+        )
     return voices
 
 
@@ -357,7 +363,7 @@ with image.imports():
     exit_grace_period=120,
     routing_region="us-west",
     min_containers=1,
-    buffer_containers=1,
+    buffer_containers=3,
 )
 @modal.sessioned()
 @modal.experimental.localized(
@@ -367,13 +373,18 @@ with image.imports():
 class VoiceBot:
     @modal.enter()
     def startup(self) -> None:
+        import asyncio
+
         from services.pipecat.deepseek_llm import (
             llm_api_key,
             llm_base_url,
             llm_model,
             llm_reasoning_effort,
         )
-        from services.pipecat.gradium_multistream import DEFAULT_MODEL as TTS_MODEL
+        from services.pipecat.gradium_multistream import (
+            DEFAULT_MODEL as TTS_MODEL,
+            resolve_gradium_voices,
+        )
         from services.pipecat.vllm_stt import stt_ws_url
 
         gradium_api_key = os.environ.get("GRADIUM_API_KEY", "").strip()
@@ -387,13 +398,19 @@ class VoiceBot:
         llm_model_name = llm_model()
         reasoning_effort = llm_reasoning_effort()
         stt_url = stt_ws_url()
-        voices = _tts_voices()
+        configured_voices = _tts_voices()
+        voices = asyncio.run(
+            resolve_gradium_voices(configured_voices, api_key=gradium_api_key)
+        )
         padding_bonus = _padding_bonus()
         turn_gap = _turn_gap()
 
         print(f"llm {llm_url} model={llm_model_name} reasoning_effort={reasoning_effort}")
         print(f"stt {stt_url}")
-        print(f"tts {TTS_MODEL} voices={list(voices)} padding_bonus={padding_bonus}")
+        print(
+            f"tts {TTS_MODEL} voices={list(configured_voices)} "
+            f"resolved_voices={list(voices)} padding_bonus={padding_bonus}"
+        )
 
         ice_servers = []
         for spec in ice_server_specs():
@@ -419,6 +436,7 @@ class VoiceBot:
                 "sample_rate": TTS_SAMPLE_RATE,
                 "tts_model": TTS_MODEL,
                 "voices": list(voices),
+                "configured_voices": list(configured_voices),
                 "speaker_names": list(SPEAKER_NAMES),
                 "padding_bonus": padding_bonus,
                 "stt_base_url": stt_url,

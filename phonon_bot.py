@@ -28,9 +28,10 @@ app = modal.App("phonon-pipecat-bot")
 PORT = 8000
 VOICE = os.environ.get("PHONON_VOICE", DEFAULT_VOICE)
 
-# Empty by default: the ASR server does not require a bearer token.
+# Optional upstream bearer token for vLLM; Modal proxy auth uses MODAL_PROXY_SECRET_NAME.
 STT_API_KEY = os.environ.get("STT_API_KEY", "")
 STT_MODEL = os.environ.get("STT_MODEL", "Qwen/Qwen3-ASR-0.6B")
+MODAL_PROXY_SECRET_NAME = os.environ.get("MODAL_PROXY_SECRET_NAME", "modal-proxy-token")
 LLM_API_KEY = os.environ.get("LLM_API_KEY", "dummy-llm")
 LLM_MODEL = os.environ.get("LLM_MODEL", "phonellm-mini-alpha-2")
 # Dedicated Endpoint phonellm-mini-alpha-2. Its backing app is named
@@ -201,6 +202,7 @@ with image.imports():
 
 @app.server(
     image=image,
+    secrets=[modal.Secret.from_name(MODAL_PROXY_SECRET_NAME)],
     volumes={MODEL_REMOTE: phonon_volume},
     cpu=2.0,
     memory=4096,

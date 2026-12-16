@@ -19,7 +19,8 @@ cd modal-phonon-voice-bot
 - A Modal account.
 - [uv](https://docs.astral.sh/uv/).
 - Node.js and npm, to build the console.
-- For `tts_multistream_bot.py` only: a Gradium API key with `tts-multistream` access, and Modal Model API proxy credentials (`MODAL_PROXY_TOKEN_ID` and `MODAL_PROXY_TOKEN_SECRET`).
+- A Modal Proxy Token (`MODAL_PROXY_TOKEN_ID` and `MODAL_PROXY_TOKEN_SECRET`) for the authenticated `qwen3-asr-vllm` server (also shared with `tts_multistream_bot.py`'s DeepSeek Model API endpoint).
+- For `tts_multistream_bot.py` only: a Gradium API key with `tts-multistream` access.
 
 ## Shared setup
 
@@ -36,7 +37,17 @@ uv run modal setup
 
 `uv run modal setup` authenticates the CLI.
 
-### 2. Deploy Qwen3-ASR
+### 2. Create the Modal proxy token Secret
+
+Both bots authenticate to `qwen3-asr-vllm` (and `tts_multistream_bot.py` also authenticates to Modal's DeepSeek Model API endpoint) using the shared `modal-proxy-token` Secret:
+
+```bash
+uv run modal secret create modal-proxy-token \
+  MODAL_PROXY_TOKEN_ID=<your-modal-proxy-token-id> \
+  MODAL_PROXY_TOKEN_SECRET=<your-modal-proxy-token-secret>
+```
+
+### 3. Deploy Qwen3-ASR
 
 From the repo root:
 
@@ -70,17 +81,13 @@ On first start, the bot downloads the q8 English weights from [gradium/phonon-31
 
 ## Deploying the Multistream podcast bot (`tts_multistream_bot.py`)
 
-### 1. Create Modal Secrets
+### 1. Create the Gradium API key Secret
 
-Create the two Secrets expected by `tts_multistream_bot.py`:
+In addition to the shared `modal-proxy-token` Secret from Shared setup, create the `gradium-api-key` Secret expected by `tts_multistream_bot.py`:
 
 ```bash
 uv run modal secret create gradium-api-key \
   GRADIUM_API_KEY=<your-gradium-api-key>
-
-uv run modal secret create modal-proxy-token \
-  MODAL_PROXY_TOKEN_ID=<your-modal-proxy-token-id> \
-  MODAL_PROXY_TOKEN_SECRET=<your-modal-proxy-token-secret>
 ```
 
 By default, `services/pipecat/deepseek_llm.py` targets a Modal Model API endpoint running `deepseek-ai/DeepSeek-V4.1-Flash-1214-Fast`. To use your own Modal Model API or OpenAI-compatible endpoint, override `LLM_BASE_URL` and `LLM_MODEL` (and optionally `LLM_REASONING_EFFORT`, which defaults to `low`, or `LLM_API_KEY` if not using a Modal proxy token).
