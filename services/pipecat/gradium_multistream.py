@@ -63,6 +63,27 @@ _UUID_RE = re.compile(
 _VOICE_UID_RE = re.compile(r"^[A-Za-z0-9_-]{16}$")
 
 
+def _compile_pronunciations(
+    pronunciations: Mapping[str, str] | None,
+) -> tuple[re.Pattern[str] | None, dict[str, str]]:
+    """Compile a whole-word pronunciation regex that skips Gradium markup tags."""
+    if not pronunciations:
+        return None, {}
+    cleaned = {
+        word.strip().casefold(): spoken
+        for word, spoken in pronunciations.items()
+        if word and word.strip()
+    }
+    if not cleaned:
+        return None, {}
+    words = "|".join(re.escape(w) for w in sorted(cleaned, key=len, reverse=True))
+    pattern = re.compile(
+        rf"(\[\[[^\]]*\]\]|\[[^\]]*\]|<[^>]*>)|\b({words})\b",
+        re.IGNORECASE,
+    )
+    return pattern, cleaned
+
+
 def _extract_voices_list(payload: Any) -> list[dict[str, Any]]:
     """Extract a list of voice metadata dicts from a Gradium ``/api/voices/`` response."""
     if isinstance(payload, list):
@@ -343,6 +364,7 @@ class GradiumMultistreamTTSService(InterruptibleTTSService):
         padding_bonus: float = DEFAULT_PADDING_BONUS,
         turn_gap: float | None = None,
         json_config: Mapping[str, Any] | None = None,
+        pronunciations: Mapping[str, str] | None = None,
         sample_rate: int = DEFAULT_SAMPLE_RATE,
         stop_frame_timeout_s: float = 15.0,
         settings: Settings | None = None,
@@ -384,6 +406,9 @@ class GradiumMultistreamTTSService(InterruptibleTTSService):
         self._resolved_voices: tuple[str, ...] | None = None
         self._resolve_lock: asyncio.Lock = asyncio.Lock()
         self._speaker_names: tuple[str, ...] = tuple(speaker_names)
+        self._pronunciation_re, self._pronunciations = _compile_pronunciations(
+            pronunciations
+        )
 
         cfg: dict[str, Any] = {"padding_bonus": padding_bonus}
         if turn_gap is not None:
@@ -903,16 +928,28 @@ class GradiumMultistreamTTSService(InterruptibleTTSService):
             if not self._disconnecting:
                 self._schedule_prewarm()
 
+    def _apply_pronunciations(self, text: str) -> str:
+        """Rewrite configured words for TTS synthesis without altering UI or LLM text."""
+        if self._pronunciation_re is None or not text:
+            return text
+        return self._pronunciation_re.sub(
+            lambda m: m.group(1)
+            if m.group(1) is not None
+            else self._pronunciations[m.group(2).casefold()],
+            text,
+        )
+
     @traced_tts
     async def run_tts(
         self, text: str, context_id: str
     ) -> AsyncGenerator[Frame | None, None]:
         """Stream one speaker-tagged chunk to the active Gradium multistream session."""
         speaker_id = self._current_speaker_id
+        spoken_text = self._apply_pronunciations(text)
         payload = json.dumps(
             {
                 "type": "text",
-                "text": text,
+                "text": spoken_text,
                 "speaker_id": int(speaker_id),
             }
         )
@@ -942,7 +979,7 @@ class GradiumMultistreamTTSService(InterruptibleTTSService):
                 ws, _ = await self._acquire_session(context_id)
                 await ws.send(payload)
 
-            await self.start_tts_usage_metrics(text)
+            await self.start_tts_usage_metrics(spoken_text)
             yield None
         except Exception as exc:
             logger.error(f"{self}: run_tts error: {exc}")
