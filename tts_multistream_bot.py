@@ -381,7 +381,7 @@ with image.imports():
 @modal.sessioned()
 @modal.experimental.localized(
     preferred_distance='short',
-    max_distance='medium',
+    max_distance='short',
 )
 class VoiceBot:
     @modal.enter()
@@ -529,13 +529,16 @@ client_image = (
 @app.function(
     image=client_image,
     scaledown_window=120,
-    region="us-west",
     routing_region="us-west",
     min_containers=5,
     buffer_containers=5,
 )
 @modal.concurrent(max_inputs=32)
 @modal.asgi_app()
+@modal.experimental.localized(
+    preferred_distance='short',
+    max_distance='short',
+)
 def site():
     """Serve the browser client and proxy its WebRTC signaling."""
     from client_host import _client_api
